@@ -3,6 +3,7 @@ pub mod coding_plan;
 pub mod config;
 pub mod env_checker;
 pub mod env_manager;
+pub mod observability;
 pub mod mcp;
 pub mod model_fetch;
 pub mod omo;

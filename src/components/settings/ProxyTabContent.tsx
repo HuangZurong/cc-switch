@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Server, Activity, Zap, Globe, ShieldAlert } from "lucide-react";
+import { Server, Activity, Zap, Globe, ShieldAlert, RotateCw } from "lucide-react";
 import { motion } from "framer-motion";
 import { useTranslation } from "react-i18next";
 import {
@@ -14,6 +14,7 @@ import { ProxyPanel } from "@/components/proxy";
 import { AutoFailoverConfigPanel } from "@/components/proxy/AutoFailoverConfigPanel";
 import { FailoverQueueManager } from "@/components/proxy/FailoverQueueManager";
 import { RectifierConfigPanel } from "@/components/settings/RectifierConfigPanel";
+import { RetryConfigPanel } from "@/components/settings/RetryConfigPanel";
 import { GlobalProxySettings } from "@/components/settings/GlobalProxySettings";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ToggleRow } from "@/components/ui/toggle-row";
@@ -267,6 +268,37 @@ export function ProxyTabContent({
           </AccordionTrigger>
           <AccordionContent className="px-6 pb-6 pt-4 border-t border-border/50">
             <RectifierConfigPanel />
+          </AccordionContent>
+        </AccordionItem>
+
+        {/* Retry Config */}
+        <AccordionItem
+          value="retry"
+          className="rounded-xl glass-card overflow-hidden"
+        >
+          <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
+            <div className="flex items-center gap-3">
+              <RotateCw className="h-5 w-5 text-blue-500" />
+              <div className="text-left">
+                <h3 className="text-base font-semibold">重试配置</h3>
+                <p className="text-sm text-muted-foreground font-normal">
+                  配置同Provider重试机制,处理临时性错误
+                </p>
+              </div>
+            </div>
+          </AccordionTrigger>
+          <AccordionContent className="px-6 pb-6 pt-4 border-t border-border/50">
+            <RetryConfigPanel
+              config={settings?.retryConfig ?? {
+                enabled: false,
+                maxRetries: 3,
+                initialDelayMs: 1000,
+                maxDelayMs: 10000,
+                backoffMultiplier: 2.0,
+                rules: [],
+              }}
+              onChange={(retryConfig) => onAutoSave({ retryConfig })}
+            />
           </AccordionContent>
         </AccordionItem>
 

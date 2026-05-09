@@ -212,6 +212,56 @@ export interface WebDavSyncSettings {
   status?: WebDavSyncStatus;
 }
 
+export type ObservabilityProvider = "langfuse" | "langsmith";
+export type ObservabilityCaptureMode = "client_only" | "client_and_upstream";
+
+export interface LangfuseSettings {
+  baseUrl: string;
+  publicKey: string;
+  secretKey: string;
+  environment: string;
+}
+
+export interface LangsmithSettings {
+  baseUrl: string;
+  apiKey: string;
+  project: string;
+  workspace: string;
+}
+
+export interface ObservabilitySettings {
+  enabled: boolean;
+  provider: ObservabilityProvider;
+  captureMode: ObservabilityCaptureMode;
+  recordFullBodies: boolean;
+  recordStreamRaw: boolean;
+  maxBodyBytes: number;
+  redactAuthorization: boolean;
+  langfuse: LangfuseSettings;
+  langsmith: LangsmithSettings;
+}
+
+export type RetryMatchMode = "any" | "all";
+
+export interface RetryRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  statusCodes: number[];
+  keywords: string[];
+  useRegex: boolean;
+  matchMode: RetryMatchMode;
+}
+
+export interface RetryConfig {
+  enabled: boolean;
+  maxRetries: number;
+  initialDelayMs: number;
+  maxDelayMs: number;
+  backoffMultiplier: number;
+  rules: RetryRule[];
+}
+
 export type RemoteSnapshotLayout = "current" | "legacy";
 
 // 远端快照信息（下载前预览）
@@ -298,6 +348,8 @@ export interface Settings {
 
   // ===== WebDAV v2 同步设置 =====
   webdavSync?: WebDavSyncSettings;
+  observability?: ObservabilitySettings;
+  retryConfig?: RetryConfig;
 
   // ===== 备份策略设置 =====
   // Auto-backup interval in hours (0=disabled, default 24)

@@ -23,6 +23,7 @@ use super::{
 use crate::commands::{CodexOAuthState, CopilotAuthState};
 use crate::proxy::providers::codex_oauth_auth::CodexOAuthManager;
 use crate::proxy::providers::copilot_auth::CopilotAuthManager;
+use crate::settings::get_settings;
 use crate::{app_config::AppType, provider::Provider};
 use http::Extensions;
 use serde_json::Value;
@@ -652,17 +653,129 @@ impl RequestForwarder {
                         });
                     }
 
-                    // 失败：记录失败并更新熔断器
-                    let _ = self
-                        .router
-                        .record_result(
-                            &provider.id,
-                            app_type_str,
-                            used_half_open_permit,
-                            false,
-                            Some(e.to_string()),
-                        )
-                        .await;
+                    // 检查是否需要同Provider重试（针对临时性错误）
+                    let retry_config = get_settings().retry_config.unwrap_or_default();
+                    if super::retry_matcher::should_retry_on_same_provider(&e, &retry_config) {
+                        log::info!(
+                            "[{app_type_str}] [RETRY-001] 检测到可重试错误，开始同Provider重试 (max_retries={})",
+                            retry_config.max_retries
+                        );
+
+                        for attempt in 1..=retry_config.max_retries {
+                            let delay = super::retry_matcher::calculate_backoff_delay(attempt, &retry_config);
+                            log::info!(
+                                "[{app_type_str}] [RETRY-002] 重试 {}/{}, 延迟 {}ms",
+                                attempt,
+                                retry_config.max_retries,
+                                delay.as_millis()
+                            );
+                            tokio::time::sleep(delay).await;
+
+                            match self
+                                .forward(
+                                    provider,
+                                    endpoint,
+                                    &provider_body,
+                                    &headers,
+                                    &extensions,
+                                    adapter.as_ref(),
+                                )
+                                .await
+                            {
+                                Ok((response, claude_api_format)) => {
+                                    log::info!("[{app_type_str}] [RETRY-003] 重试成功 (attempt={attempt})");
+
+                                    // 记录成功
+                                    let _ = self
+                                        .router
+                                        .record_result(
+                                            &provider.id,
+                                            app_type_str,
+                                            used_half_open_permit,
+                                            true,
+                                            None,
+                                        )
+                                        .await;
+
+                                    // 更新当前应用类型使用的 provider
+                                    {
+                                        let mut current_providers = self.current_providers.write().await;
+                                        current_providers.insert(
+                                            app_type_str.to_string(),
+                                            (provider.id.clone(), provider.name.clone()),
+                                        );
+                                    }
+
+                                    // 更新成功统计
+                                    {
+                                        let mut status = self.status.write().await;
+                                        status.success_requests += 1;
+                                        status.last_error = None;
+                                        let should_switch =
+                                            self.current_provider_id_at_start.as_str() != provider.id.as_str();
+                                        if should_switch {
+                                            status.failover_count += 1;
+
+                                            let fm = self.failover_manager.clone();
+                                            let ah = self.app_handle.clone();
+                                            let pid = provider.id.clone();
+                                            let pname = provider.name.clone();
+                                            let at = app_type_str.to_string();
+
+                                            tokio::spawn(async move {
+                                                let _ = fm.try_switch(ah.as_ref(), &at, &pid, &pname).await;
+                                            });
+                                        }
+                                        if status.total_requests > 0 {
+                                            status.success_rate = (status.success_requests as f32
+                                                / status.total_requests as f32)
+                                                * 100.0;
+                                        }
+                                    }
+
+                                    return Ok(ForwardResult {
+                                        response,
+                                        provider: provider.clone(),
+                                        claude_api_format,
+                                    });
+                                }
+                                Err(retry_err) => {
+                                    log::warn!(
+                                        "[{app_type_str}] [RETRY-004] 重试失败 (attempt={attempt}): {retry_err}"
+                                    );
+                                    if attempt == retry_config.max_retries {
+                                        log::warn!(
+                                            "[{app_type_str}] [RETRY-005] 已达最大重试次数，继续尝试下一个Provider"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        // 所有重试都失败，记录失败并继续下一个provider
+                        let _ = self
+                            .router
+                            .record_result(
+                                &provider.id,
+                                app_type_str,
+                                used_half_open_permit,
+                                false,
+                                Some(e.to_string()),
+                            )
+                            .await;
+                    } else {
+                        // 不需要重试，直接记录失败
+                        let _ = self
+                            .router
+                            .record_result(
+                                &provider.id,
+                                app_type_str,
+                                used_half_open_permit,
+                                false,
+                                Some(e.to_string()),
+                            )
+                            .await;
+                    }
 
                     // 分类错误
                     let category = self.categorize_proxy_error(&e);

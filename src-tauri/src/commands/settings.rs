@@ -21,6 +21,21 @@ fn merge_settings_for_save(
         }
         _ => {}
     }
+
+    match (&mut incoming.observability, &existing.observability) {
+        (None, _) => {
+            incoming.observability = existing.observability.clone();
+        }
+        (Some(incoming_obs), Some(existing_obs)) => {
+            if incoming_obs.langfuse.secret_key.is_empty() && !existing_obs.langfuse.secret_key.is_empty() {
+                incoming_obs.langfuse.secret_key = existing_obs.langfuse.secret_key.clone();
+            }
+            if incoming_obs.langsmith.api_key.is_empty() && !existing_obs.langsmith.api_key.is_empty() {
+                incoming_obs.langsmith.api_key = existing_obs.langsmith.api_key.clone();
+            }
+        }
+        _ => {}
+    }
     incoming
 }
 

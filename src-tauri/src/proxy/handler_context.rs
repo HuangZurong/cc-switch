@@ -32,6 +32,7 @@ pub struct StreamingTimeoutConfig {
 /// - 请求模型名称
 /// - 日志标签
 /// - Session ID（用于日志关联）
+#[derive(Clone)]
 pub struct RequestContext {
     /// 请求开始时间
     pub start_time: Instant,
@@ -57,6 +58,7 @@ pub struct RequestContext {
     pub app_type: AppType,
     /// Session ID（从客户端请求提取或新生成）
     pub session_id: String,
+    pub client_request_body: Option<String>,
     /// 整流器配置
     pub rectifier_config: RectifierConfig,
     /// 优化器配置
@@ -161,6 +163,7 @@ impl RequestContext {
             app_type_str,
             app_type,
             session_id,
+            client_request_body: None,
             rectifier_config,
             optimizer_config,
             copilot_optimizer_config,
@@ -185,6 +188,11 @@ impl RequestContext {
             .unwrap_or("unknown")
             .to_string();
 
+        self
+    }
+
+    pub fn with_client_request_body(mut self, body: impl Into<String>) -> Self {
+        self.client_request_body = Some(body.into());
         self
     }
 

@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
@@ -121,6 +120,265 @@ impl Default for WebDavSyncSettings {
             remote_root: default_remote_root(),
             profile: default_profile(),
             status: WebDavSyncStatus::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ObservabilityProvider {
+    Langfuse,
+    Langsmith,
+}
+
+impl Default for ObservabilityProvider {
+    fn default() -> Self {
+        Self::Langfuse
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LangfuseSettings {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub public_key: String,
+    #[serde(default)]
+    pub secret_key: String,
+    #[serde(default)]
+    pub environment: String,
+}
+
+impl Default for LangfuseSettings {
+    fn default() -> Self {
+        Self {
+            base_url: "https://cloud.langfuse.com".to_string(),
+            public_key: String::new(),
+            secret_key: String::new(),
+            environment: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LangsmithSettings {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub workspace: String,
+}
+
+impl Default for LangsmithSettings {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.smith.langchain.com".to_string(),
+            api_key: String::new(),
+            project: "cc-switch".to_string(),
+            workspace: String::new(),
+        }
+    }
+}
+
+fn default_capture_mode() -> String {
+    "client_only".to_string()
+}
+
+fn default_max_body_bytes() -> usize {
+    512 * 1024
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservabilitySettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub provider: ObservabilityProvider,
+    #[serde(default = "default_capture_mode")]
+    pub capture_mode: String,
+    #[serde(default = "default_true")]
+    pub record_full_bodies: bool,
+    #[serde(default = "default_true")]
+    pub record_stream_raw: bool,
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    #[serde(default)]
+    pub redact_authorization: bool,
+    #[serde(default)]
+    pub langfuse: LangfuseSettings,
+    #[serde(default)]
+    pub langsmith: LangsmithSettings,
+}
+
+impl Default for ObservabilitySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: ObservabilityProvider::default(),
+            capture_mode: default_capture_mode(),
+            record_full_bodies: true,
+            record_stream_raw: true,
+            max_body_bytes: default_max_body_bytes(),
+            redact_authorization: true,
+            langfuse: LangfuseSettings::default(),
+            langsmith: LangsmithSettings::default(),
+        }
+    }
+}
+
+impl ObservabilitySettings {
+    fn normalize(&mut self) {
+        self.capture_mode = match self.capture_mode.trim() {
+            "client_only" | "client_and_upstream" => self.capture_mode.trim().to_string(),
+            _ => default_capture_mode(),
+        };
+
+        self.max_body_bytes = self.max_body_bytes.clamp(4 * 1024, 4 * 1024 * 1024);
+
+        self.langfuse.base_url = self.langfuse.base_url.trim().to_string();
+        self.langfuse.public_key = self.langfuse.public_key.trim().to_string();
+        self.langfuse.secret_key = self.langfuse.secret_key.trim().to_string();
+        self.langfuse.environment = self.langfuse.environment.trim().to_string();
+
+        self.langsmith.base_url = self.langsmith.base_url.trim().to_string();
+        self.langsmith.api_key = self.langsmith.api_key.trim().to_string();
+        self.langsmith.project = self.langsmith.project.trim().to_string();
+        self.langsmith.workspace = self.langsmith.workspace.trim().to_string();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RetryMatchMode {
+    Any,
+    All,
+}
+
+impl Default for RetryMatchMode {
+    fn default() -> Self {
+        Self::Any
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub status_codes: Vec<u16>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub use_regex: bool,
+    #[serde(default)]
+    pub match_mode: RetryMatchMode,
+}
+
+fn default_max_retries() -> u32 {
+    3
+}
+
+fn default_initial_delay_ms() -> u64 {
+    1000
+}
+
+fn default_max_delay_ms() -> u64 {
+    10000
+}
+
+fn default_backoff_multiplier() -> f64 {
+    2.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_initial_delay_ms")]
+    pub initial_delay_ms: u64,
+    #[serde(default = "default_max_delay_ms")]
+    pub max_delay_ms: u64,
+    #[serde(default = "default_backoff_multiplier")]
+    pub backoff_multiplier: f64,
+    #[serde(default)]
+    pub rules: Vec<RetryRule>,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_retries: default_max_retries(),
+            initial_delay_ms: default_initial_delay_ms(),
+            max_delay_ms: default_max_delay_ms(),
+            backoff_multiplier: default_backoff_multiplier(),
+            rules: Self::default_rules(),
+        }
+    }
+}
+
+impl RetryConfig {
+    pub fn default_rules() -> Vec<RetryRule> {
+        vec![
+            RetryRule {
+                id: "temporary-suspension".to_string(),
+                name: "临时挂起".to_string(),
+                enabled: true,
+                status_codes: vec![403],
+                keywords: vec!["temporarily".to_string(), "suspended".to_string()],
+                use_regex: false,
+                match_mode: RetryMatchMode::All,
+            },
+            RetryRule {
+                id: "rate-limit".to_string(),
+                name: "限流错误".to_string(),
+                enabled: true,
+                status_codes: vec![429],
+                keywords: vec!["rate limit".to_string(), "too many requests".to_string()],
+                use_regex: false,
+                match_mode: RetryMatchMode::Any,
+            },
+            RetryRule {
+                id: "service-unavailable".to_string(),
+                name: "服务不可用".to_string(),
+                enabled: true,
+                status_codes: vec![503, 502],
+                keywords: vec![
+                    "service unavailable".to_string(),
+                    "try again".to_string(),
+                ],
+                use_regex: false,
+                match_mode: RetryMatchMode::Any,
+            },
+        ]
+    }
+
+    fn normalize(&mut self) {
+        self.max_retries = self.max_retries.clamp(1, 10);
+        self.initial_delay_ms = self.initial_delay_ms.clamp(100, 30000);
+        self.max_delay_ms = self.max_delay_ms.clamp(1000, 60000);
+        self.backoff_multiplier = self.backoff_multiplier.clamp(1.0, 5.0);
+
+        for rule in &mut self.rules {
+            rule.name = rule.name.trim().to_string();
+            rule.keywords = rule
+                .keywords
+                .iter()
+                .map(|k| k.trim().to_lowercase())
+                .filter(|k| !k.is_empty())
+                .collect();
         }
     }
 }
@@ -260,6 +518,12 @@ pub struct AppSettings {
     // ===== WebDAV 同步设置 =====
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webdav_sync: Option<WebDavSyncSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observability: Option<ObservabilitySettings>,
+
+    // ===== 重试配置 =====
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_config: Option<RetryConfig>,
 
     // ===== WebDAV 备份设置（旧版，保留向后兼容）=====
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +587,8 @@ impl Default for AppSettings {
             skill_sync_method: SyncMethod::default(),
             skill_storage_location: SkillStorageLocation::default(),
             webdav_sync: None,
+            observability: None,
+            retry_config: None,
             webdav_backup: None,
             backup_interval_hours: None,
             backup_retain_count: None,
@@ -389,6 +655,14 @@ impl AppSettings {
             if sync.is_empty() {
                 self.webdav_sync = None;
             }
+        }
+
+        if let Some(observability) = &mut self.observability {
+            observability.normalize();
+        }
+
+        if let Some(retry_config) = &mut self.retry_config {
+            retry_config.normalize();
         }
     }
 
@@ -492,6 +766,10 @@ pub fn get_settings_for_frontend() -> AppSettings {
     let mut settings = get_settings();
     if let Some(sync) = &mut settings.webdav_sync {
         sync.password.clear();
+    }
+    if let Some(observability) = &mut settings.observability {
+        observability.langfuse.secret_key.clear();
+        observability.langsmith.api_key.clear();
     }
     settings.webdav_backup = None;
     settings

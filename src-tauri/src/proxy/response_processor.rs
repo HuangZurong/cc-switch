@@ -11,6 +11,7 @@ use super::{
     usage::parser::TokenUsage,
     ProxyError,
 };
+use crate::services::observability;
 use axum::http::{header::HeaderMap, HeaderName};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -216,10 +217,28 @@ pub async fn handle_streaming(
 
     // 获取流式超时配置
     let timeout_config = ctx.streaming_timeout_config();
+    let export_ctx = ctx.clone();
+    let on_complete: StreamCompleteCallback = Arc::new(move |raw_stream| {
+        observability::export_success(
+            &export_ctx,
+            Some(raw_stream),
+            Some(export_ctx.request_model.clone()),
+            None,
+            status.as_u16(),
+            true,
+            None,
+        );
+    });
 
     // 创建带日志和超时的透传流
     let logged_stream =
-        create_logged_passthrough_stream(stream, ctx.tag, Some(usage_collector), timeout_config);
+        create_logged_passthrough_stream(
+            stream,
+            ctx.tag,
+            Some(usage_collector),
+            Some(on_complete),
+            timeout_config,
+        );
 
     let body = axum::body::Body::from_stream(logged_stream);
     match builder.body(body) {
@@ -256,6 +275,9 @@ pub async fn handle_non_streaming(
     );
 
     // 解析并记录使用量
+    let response_body_text = String::from_utf8_lossy(&body_bytes).to_string();
+    let mut export_model = Some(ctx.request_model.clone());
+    let mut export_usage = Some(TokenUsage::default());
     if let Ok(json_value) = serde_json::from_slice::<Value>(&body_bytes) {
         // 解析使用量
         if let Some(usage) = (parser_config.response_parser)(&json_value) {
@@ -267,6 +289,8 @@ pub async fn handle_non_streaming(
             } else {
                 ctx.request_model.clone()
             };
+            export_model = Some(model.clone());
+            export_usage = Some(usage.clone());
 
             spawn_log_usage(
                 state,
@@ -283,6 +307,7 @@ pub async fn handle_non_streaming(
                 .and_then(|m| m.as_str())
                 .unwrap_or(&ctx.request_model)
                 .to_string();
+            export_model = Some(model.clone());
             spawn_log_usage(
                 state,
                 ctx,
@@ -312,6 +337,7 @@ pub async fn handle_non_streaming(
             status.as_u16(),
             false,
         );
+        export_usage = Some(TokenUsage::default());
     }
 
     // 构建响应
@@ -319,6 +345,16 @@ pub async fn handle_non_streaming(
     for (key, value) in response_headers.iter() {
         builder = builder.header(key, value);
     }
+
+    observability::export_success(
+        ctx,
+        Some(response_body_text),
+        export_model,
+        export_usage,
+        status.as_u16(),
+        false,
+        None,
+    );
 
     let body = axum::body::Body::from(body_bytes);
     builder.body(body).map_err(|e| {
@@ -348,6 +384,7 @@ pub async fn process_response(
 // ============================================================================
 
 type UsageCallbackWithTiming = Arc<dyn Fn(Vec<Value>, Option<u64>) + Send + Sync + 'static>;
+type StreamCompleteCallback = Arc<dyn Fn(String) + Send + Sync + 'static>;
 
 /// SSE 使用量收集器
 #[derive(Clone)]
@@ -603,11 +640,14 @@ pub fn create_logged_passthrough_stream(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     tag: &'static str,
     usage_collector: Option<SseUsageCollector>,
+    on_complete: Option<StreamCompleteCallback>,
     timeout_config: StreamingTimeoutConfig,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = String::new();
         let mut utf8_remainder: Vec<u8> = Vec::new();
+        let mut raw_stream = String::new();
+        let mut raw_utf8_remainder: Vec<u8> = Vec::new();
         let mut collector = usage_collector;
         let mut is_first_chunk = true;
 
@@ -660,6 +700,7 @@ pub fn create_logged_passthrough_stream(
                     }
                     is_first_chunk = false;
                     crate::proxy::sse::append_utf8_safe(&mut buffer, &mut utf8_remainder, &bytes);
+                    crate::proxy::sse::append_utf8_safe(&mut raw_stream, &mut raw_utf8_remainder, &bytes);
 
                     // 尝试解析并记录完整的 SSE 事件
                     while let Some(event_text) = take_sse_block(&mut buffer) {
@@ -700,6 +741,9 @@ pub fn create_logged_passthrough_stream(
 
         if let Some(c) = collector.take() {
             c.finish().await;
+        }
+        if let Some(callback) = on_complete {
+            callback(raw_stream);
         }
     }
 }

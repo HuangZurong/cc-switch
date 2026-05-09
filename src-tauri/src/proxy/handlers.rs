@@ -1,12 +1,9 @@
-//! 请求处理器
+﻿//! 璇锋眰澶勭悊鍣?//!
+//! 澶勭悊鍚勭API绔偣鐨凥TTP璇锋眰
 //!
-//! 处理各种API端点的HTTP请求
-//!
-//! 重构后的结构：
-//! - 通用逻辑提取到 `handler_context` 和 `response_processor` 模块
-//! - 各 handler 只保留独特的业务逻辑
-//! - Claude 的格式转换逻辑保留在此文件（用于 OpenRouter 旧接口回退）
-
+//! 閲嶆瀯鍚庣殑缁撴瀯锛?//! - 閫氱敤閫昏緫鎻愬彇鍒?`handler_context` 鍜?`response_processor` 妯″潡
+//! - 鍚?handler 鍙繚鐣欑嫭鐗圭殑涓氬姟閫昏緫
+//! - Claude 鐨勬牸寮忚浆鎹㈤€昏緫淇濈暀鍦ㄦ鏂囦欢锛堢敤浜?OpenRouter 鏃ф帴鍙ｅ洖閫€锛?
 use super::{
     error_mapper::{get_error_message, map_proxy_error_to_status},
     handler_config::{
@@ -34,12 +31,13 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 // ============================================================================
-// 健康检查和状态查询（简单端点）
+// 鍋ュ悍妫€鏌ュ拰鐘舵€佹煡璇紙绠€鍗曠鐐癸級
 // ============================================================================
 
-/// 健康检查
+/// Health check
 pub async fn health_check() -> (StatusCode, Json<Value>) {
     (
         StatusCode::OK,
@@ -50,21 +48,17 @@ pub async fn health_check() -> (StatusCode, Json<Value>) {
     )
 }
 
-/// 获取服务状态
+/// Get proxy status
 pub async fn get_status(State(state): State<ProxyState>) -> Result<Json<ProxyStatus>, ProxyError> {
     let status = state.status.read().await.clone();
     Ok(Json(status))
 }
 
 // ============================================================================
-// Claude API 处理器（包含格式转换逻辑）
-// ============================================================================
+// Claude API 澶勭悊鍣紙鍖呭惈鏍煎紡杞崲閫昏緫锛?// ============================================================================
 
-/// 处理 /v1/messages 请求（Claude API）
-///
-/// Claude 处理器包含独特的格式转换逻辑：
-/// - 过去用于 OpenRouter 的 OpenAI Chat Completions 兼容接口（Anthropic ↔ OpenAI 转换）
-/// - 现在 OpenRouter 已推出 Claude Code 兼容接口，默认不再启用该转换（逻辑保留以备回退）
+/// 澶勭悊 /v1/messages 璇锋眰锛圕laude API锛?///
+/// Handle Claude /v1/messages requests.
 pub async fn handle_messages(
     State(state): State<ProxyState>,
     request: axum::extract::Request,
@@ -81,8 +75,9 @@ pub async fn handle_messages(
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
-    let mut ctx =
-        RequestContext::new(&state, &body, &headers, AppType::Claude, "Claude", "claude").await?;
+    let mut ctx = RequestContext::new(&state, &body, &headers, AppType::Claude, "Claude", "claude")
+        .await?
+        .with_client_request_body(String::from_utf8_lossy(&body_bytes).to_string());
 
     let endpoint = uri
         .path_and_query()
@@ -94,7 +89,7 @@ pub async fn handle_messages(
         .and_then(|s| s.as_bool())
         .unwrap_or(false);
 
-    // 转发请求
+    // 杞彂璇锋眰
     let forwarder = ctx.create_forwarder(&state);
     let result = match forwarder
         .forward_with_retry(
@@ -125,23 +120,22 @@ pub async fn handle_messages(
         .to_string();
     let response = result.response;
 
-    // 检查是否需要格式转换（OpenRouter 等中转服务）
+    // 妫€鏌ユ槸鍚﹂渶瑕佹牸寮忚浆鎹紙OpenRouter 绛変腑杞湇鍔★級
     let adapter = get_adapter(&AppType::Claude);
     let needs_transform = adapter.needs_transform(&ctx.provider);
 
-    // Claude 特有：格式转换处理
+    // Claude-specific transform path.
     if needs_transform {
         return handle_claude_transform(response, &ctx, &state, &body, is_stream, &api_format)
             .await;
     }
 
-    // 通用响应处理（透传模式）
+    // Generic passthrough response processing.
     process_response(response, &ctx, &state, &CLAUDE_PARSER_CONFIG).await
 }
 
-/// Claude 格式转换处理（独有逻辑）
-///
-/// 支持 OpenAI Chat Completions 和 Responses API 两种格式的转换
+/// Claude 鏍煎紡杞崲澶勭悊锛堢嫭鏈夐€昏緫锛?///
+/// Handle Claude transform responses.
 async fn handle_claude_transform(
     response: super::hyper_client::ProxyResponse,
     ctx: &RequestContext,
@@ -155,7 +149,7 @@ async fn handle_claude_transform(
     let tool_schema_hints = (!tool_schema_hints.is_empty()).then_some(tool_schema_hints);
 
     if is_stream {
-        // 根据 api_format 选择流式转换器
+        // Pick the streaming transformer for the upstream format.
         let stream = response.bytes_stream();
         let sse_stream: Box<
             dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin,
@@ -173,7 +167,7 @@ async fn handle_claude_transform(
             Box::new(Box::pin(create_anthropic_sse_stream(stream)))
         };
 
-        // 创建使用量收集器
+        // 鍒涘缓浣跨敤閲忔敹闆嗗櫒
         let usage_collector = {
             let state = state.clone();
             let provider_id = ctx.provider.id.clone();
@@ -204,18 +198,30 @@ async fn handle_claude_transform(
                         .await;
                     });
                 } else {
-                    log::debug!("[Claude] OpenRouter 流式响应缺少 usage 统计，跳过消费记录");
+                    log::debug!("[Claude] transformed stream missing usage stats");
                 }
             })
         };
 
-        // 获取流式超时配置
+        // 鑾峰彇娴佸紡瓒呮椂閰嶇疆
         let timeout_config = ctx.streaming_timeout_config();
 
+        let export_ctx = ctx.clone();
         let logged_stream = create_logged_passthrough_stream(
             sse_stream,
             "Claude/OpenRouter",
             Some(usage_collector),
+            Some(Arc::new(move |raw_stream| {
+                crate::services::observability::export_success(
+                    &export_ctx,
+                    Some(raw_stream),
+                    Some(export_ctx.request_model.clone()),
+                    None,
+                    status.as_u16(),
+                    true,
+                    None,
+                );
+            })),
             timeout_config,
         );
 
@@ -233,7 +239,7 @@ async fn handle_claude_transform(
         return Ok((headers, body).into_response());
     }
 
-    // 非流式响应转换 (OpenAI/Responses → Anthropic)
+    // 闈炴祦寮忓搷搴旇浆鎹?(OpenAI/Responses 鈫?Anthropic)
     let body_timeout =
         if ctx.app_config.auto_failover_enabled && ctx.app_config.non_streaming_timeout > 0 {
             std::time::Duration::from_secs(ctx.app_config.non_streaming_timeout as u64)
@@ -246,11 +252,11 @@ async fn handle_claude_transform(
     let body_str = String::from_utf8_lossy(&body_bytes);
 
     let upstream_response: Value = serde_json::from_slice(&body_bytes).map_err(|e| {
-        log::error!("[Claude] 解析上游响应失败: {e}, body: {body_str}");
+        log::error!("[Claude] 瑙ｆ瀽涓婃父鍝嶅簲澶辫触: {e}, body: {body_str}");
         ProxyError::TransformError(format!("Failed to parse upstream response: {e}"))
     })?;
 
-    // 根据 api_format 选择非流式转换器
+    // 鏍规嵁 api_format 閫夋嫨闈炴祦寮忚浆鎹㈠櫒
     let anthropic_response = if api_format == "openai_responses" {
         transform_responses::responses_to_anthropic(upstream_response)
     } else if api_format == "gemini_native" {
@@ -265,11 +271,11 @@ async fn handle_claude_transform(
         transform::openai_to_anthropic(upstream_response)
     }
     .map_err(|e| {
-        log::error!("[Claude] 转换响应失败: {e}");
+        log::error!("[Claude] failed to transform response: {e}");
         e
     })?;
 
-    // 记录使用量
+    // Record usage for transformed non-streaming responses.
     if let Some(usage) = TokenUsage::from_claude_response(&anthropic_response) {
         let model = anthropic_response
             .get("model")
@@ -300,7 +306,7 @@ async fn handle_claude_transform(
         });
     }
 
-    // 构建响应
+    // 鏋勫缓鍝嶅簲
     let mut builder = axum::response::Response::builder().status(status);
     strip_entity_headers_for_rebuilt_body(&mut response_headers);
     strip_hop_by_hop_response_headers(&mut response_headers);
@@ -312,13 +318,26 @@ async fn handle_claude_transform(
     builder = builder.header("content-type", "application/json");
 
     let response_body = serde_json::to_vec(&anthropic_response).map_err(|e| {
-        log::error!("[Claude] 序列化响应失败: {e}");
+        log::error!("[Claude] failed to serialize response: {e}");
         ProxyError::TransformError(format!("Failed to serialize response: {e}"))
     })?;
 
+    crate::services::observability::export_success(
+        ctx,
+        Some(String::from_utf8_lossy(&response_body).to_string()),
+        anthropic_response
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(|m| m.to_string()),
+        TokenUsage::from_claude_response(&anthropic_response),
+        status.as_u16(),
+        false,
+        None,
+    );
+
     let body = axum::body::Body::from(response_body);
     builder.body(body).map_err(|e| {
-        log::error!("[Claude] 构建响应失败: {e}");
+        log::error!("[Claude] 鏋勫缓鍝嶅簲澶辫触: {e}");
         ProxyError::Internal(format!("Failed to build response: {e}"))
     })
 }
@@ -330,11 +349,11 @@ fn endpoint_with_query(uri: &axum::http::Uri, endpoint: &str) -> String {
     }
 }
 
-// ============================================================================
-// Codex API 处理器
-// ============================================================================
 
-/// 处理 /v1/chat/completions 请求（OpenAI Chat Completions API - Codex CLI）
+// ============================================================================
+// Codex API 澶勭悊鍣?// ============================================================================
+
+/// Handle Codex chat completions.
 pub async fn handle_chat_completions(
     State(state): State<ProxyState>,
     request: axum::extract::Request,
@@ -351,8 +370,9 @@ pub async fn handle_chat_completions(
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
-    let mut ctx =
-        RequestContext::new(&state, &body, &headers, AppType::Codex, "Codex", "codex").await?;
+    let mut ctx = RequestContext::new(&state, &body, &headers, AppType::Codex, "Codex", "codex")
+        .await?
+        .with_client_request_body(String::from_utf8_lossy(&body_bytes).to_string());
     let endpoint = endpoint_with_query(&uri, "/chat/completions");
 
     let is_stream = body
@@ -388,7 +408,7 @@ pub async fn handle_chat_completions(
     process_response(response, &ctx, &state, &OPENAI_PARSER_CONFIG).await
 }
 
-/// 处理 /v1/responses 请求（OpenAI Responses API - Codex CLI 透传）
+/// Handle Codex responses.
 pub async fn handle_responses(
     State(state): State<ProxyState>,
     request: axum::extract::Request,
@@ -405,8 +425,9 @@ pub async fn handle_responses(
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
-    let mut ctx =
-        RequestContext::new(&state, &body, &headers, AppType::Codex, "Codex", "codex").await?;
+    let mut ctx = RequestContext::new(&state, &body, &headers, AppType::Codex, "Codex", "codex")
+        .await?
+        .with_client_request_body(String::from_utf8_lossy(&body_bytes).to_string());
     let endpoint = endpoint_with_query(&uri, "/responses");
 
     let is_stream = body
@@ -442,7 +463,7 @@ pub async fn handle_responses(
     process_response(response, &ctx, &state, &CODEX_PARSER_CONFIG).await
 }
 
-/// 处理 /v1/responses/compact 请求（OpenAI Responses Compact API - Codex CLI 透传）
+/// Handle Codex compact responses.
 pub async fn handle_responses_compact(
     State(state): State<ProxyState>,
     request: axum::extract::Request,
@@ -459,8 +480,9 @@ pub async fn handle_responses_compact(
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
-    let mut ctx =
-        RequestContext::new(&state, &body, &headers, AppType::Codex, "Codex", "codex").await?;
+    let mut ctx = RequestContext::new(&state, &body, &headers, AppType::Codex, "Codex", "codex")
+        .await?
+        .with_client_request_body(String::from_utf8_lossy(&body_bytes).to_string());
     let endpoint = endpoint_with_query(&uri, "/responses/compact");
 
     let is_stream = body
@@ -497,10 +519,9 @@ pub async fn handle_responses_compact(
 }
 
 // ============================================================================
-// Gemini API 处理器
-// ============================================================================
+// Gemini API 澶勭悊鍣?// ============================================================================
 
-/// 处理 Gemini API 请求（透传，包括查询参数）
+/// 澶勭悊 Gemini API 璇锋眰锛堥€忎紶锛屽寘鎷煡璇㈠弬鏁帮級
 pub async fn handle_gemini(
     State(state): State<ProxyState>,
     uri: axum::http::Uri,
@@ -517,12 +538,13 @@ pub async fn handle_gemini(
     let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?;
 
-    // Gemini 的模型名称在 URI 中
+    // Gemini model name comes from the URI.
     let mut ctx = RequestContext::new(&state, &body, &headers, AppType::Gemini, "Gemini", "gemini")
         .await?
+        .with_client_request_body(String::from_utf8_lossy(&body_bytes).to_string())
         .with_model_from_uri(&uri);
 
-    // 提取完整的路径和查询参数
+    // 鎻愬彇瀹屾暣鐨勮矾寰勫拰鏌ヨ鍙傛暟
     let endpoint = uri
         .path_and_query()
         .map(|pq| pq.as_str())
@@ -562,8 +584,7 @@ pub async fn handle_gemini(
 }
 
 // ============================================================================
-// 使用量记录（保留用于 Claude 转换逻辑）
-// ============================================================================
+// 浣跨敤閲忚褰曪紙淇濈暀鐢ㄤ簬 Claude 杞崲閫昏緫锛?// ============================================================================
 
 fn log_forward_error(
     state: &ProxyState,
@@ -572,6 +593,7 @@ fn log_forward_error(
     error: &ProxyError,
 ) {
     use super::usage::logger::UsageLogger;
+    use crate::services::observability;
 
     let logger = UsageLogger::new(&state.db);
     let status_code = map_proxy_error_to_status(error);
@@ -584,18 +606,24 @@ fn log_forward_error(
         ctx.app_type_str.to_string(),
         ctx.request_model.clone(),
         status_code,
-        error_message,
+        error_message.clone(),
         ctx.latency_ms(),
         is_streaming,
         Some(ctx.session_id.clone()),
         None,
     ) {
-        log::warn!("记录失败请求日志失败: {e}");
+        log::warn!("request error log failed: {e}");
     }
+
+    observability::export_error(
+        ctx,
+        status_code,
+        error_message.to_string(),
+        is_streaming,
+    );
 }
 
-/// 记录请求使用量
-#[allow(clippy::too_many_arguments)]
+/// 璁板綍璇锋眰浣跨敤閲?#[allow(clippy::too_many_arguments)]
 async fn log_usage(
     state: &ProxyState,
     provider_id: &str,
@@ -638,6 +666,6 @@ async fn log_usage(
         None, // provider_type
         is_streaming,
     ) {
-        log::warn!("[USG-001] 记录使用量失败: {e}");
+        log::warn!("[USG-001] failed to log usage: {e}");
     }
 }
